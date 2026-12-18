@@ -16,52 +16,110 @@ on:
 jobs:
   release:
     runs-on: blacksmith-4vcpu-ubuntu-2404
+
+    # Inputs are handed to the shell as environment variables and never
+    # interpolated into a `run:` script with `${{ }}`. The runner substitutes
+    # `${{ }}` into the script text before bash parses it, so an input can
+    # otherwise break out of its quoting and run arbitrary commands here.
+    env:
+      COMMIT_INPUT: ${{ inputs.commit }}
+      VERSION_INPUT: ${{ inputs.version }}
+
     steps:
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          shopt -s extglob
+
+          # `read` below stops at the first newline, so a multi-line value would
+          # be silently truncated to its first line instead of rejected.
+          if [[ "$VERSION_INPUT" == *$'\n'* || "$COMMIT_INPUT" == *$'\n'* ]]; then
+            printf 'Inputs must be single-line values.\n' >&2
+            exit 1
+          fi
+
+          if [[ ! "$VERSION_INPUT" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            printf 'Invalid version input: %q\n' "$VERSION_INPUT" >&2
+            printf 'Expected MAJOR[.MINOR[.PATCH]], digits only (for example 4, 4.1 or 4.2.1).\n' >&2
+            exit 1
+          fi
+
+          COMMITS_CSV=''
+          if [[ -n "$COMMIT_INPUT" ]]; then
+            IFS=',' read -ra RAW_COMMITS <<< "$COMMIT_INPUT"
+            for raw in "${RAW_COMMITS[@]}"; do
+              commit="${raw##+([[:space:]])}"   # trim, so 'a, b' is accepted
+              commit="${commit%%+([[:space:]])}"
+              if [[ -z "$commit" ]]; then
+                continue
+              fi
+              if [[ ! "$commit" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+                printf 'Invalid commit SHA: %q\n' "$raw" >&2
+                printf 'Expected a comma-separated list of 7 to 40 hexadecimal characters.\n' >&2
+                exit 1
+              fi
+              COMMITS_CSV="${COMMITS_CSV:+$COMMITS_CSV,}$commit"
+            done
+          fi
+
+          # Only validated values reach the steps below: hex digits, '.' and ','.
+          {
+            echo "RELEASE_VERSION=$VERSION_INPUT"
+            echo "MAJOR_VERSION=${VERSION_INPUT%%.*}"
+            echo "COMMITS_CSV=$COMMITS_CSV"
+          } >> "$GITHUB_ENV"
+
       - name: Checkout repository
-        uses: actions/checkout@v4
+        # uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
 
-      - run: |
-          echo "# Nx Cloud Workflows Release" >> $GITHUB_STEP_SUMMARY
+      - name: Configure git
+        run: |
+          set -euo pipefail
+          echo "# Nx Cloud Workflows Release" >> "$GITHUB_STEP_SUMMARY"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch --all
 
       - name: Create or checkout branch
         run: |
-          MAJOR_VERSION=$(echo ${{ github.event.inputs.version }} | cut -d. -f1)
-          if git show-ref --verify --quiet refs/remotes/origin/releases/v$MAJOR_VERSION; then
-            git checkout releases/v$MAJOR_VERSION
+          set -euo pipefail
+          BRANCH="releases/v$MAJOR_VERSION"
+          if git show-ref --verify --quiet "refs/remotes/origin/$BRANCH"; then
+            git checkout "$BRANCH"
           else
-            git checkout -b releases/v$MAJOR_VERSION
+            git checkout -b "$BRANCH"
           fi
 
       - name: Cherry-pick commits
+        if: ${{ inputs.commit }}
         run: |
-          IFS=',' read -ra COMMITS <<< "${{ github.event.inputs.commit }}"
-          for i in "${COMMITS[@]}"; do
-            git cherry-pick $i
+          set -euo pipefail
+          if [[ -z "$COMMITS_CSV" ]]; then
+            echo 'No commit SHAs to cherry-pick.'
+            exit 0
+          fi
+          IFS=',' read -ra COMMITS <<< "$COMMITS_CSV"
+          for commit in "${COMMITS[@]}"; do
+            git cherry-pick -- "$commit"
           done
-        if: ${{ github.event.inputs.commit }}
 
       - name: Push changes
         run: |
-          MAJOR_VERSION=$(echo ${{ github.event.inputs.version }} | cut -d. -f1)
-          git push origin releases/v$MAJOR_VERSION
-          echo "releases/v$MAJOR_VERSION updated" >> $GITHUB_STEP_SUMMARY
+          set -euo pipefail
+          git push origin "releases/v$MAJOR_VERSION"
+          echo "releases/v$MAJOR_VERSION updated" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create or update tags
         run: |
-          IFS='.' read -ra VERSIONS <<< "${{ github.event.inputs.version }}"
-          TAG=""
-          for i in "${VERSIONS[@]}"; do
-            if [ -z "$TAG" ]; then
-              TAG="$i"
-            else
-              TAG="$TAG.$i"
-            fi
-            git tag -f v$TAG
-            git push -f origin v$TAG
-            echo "v$TAG created :rocket:" >> $GITHUB_STEP_SUMMARY
+          set -euo pipefail
+          IFS='.' read -ra VERSIONS <<< "$RELEASE_VERSION"
+          TAG=''
+          for part in "${VERSIONS[@]}"; do
+            TAG="${TAG:+$TAG.}$part"
+            git tag -f "v$TAG"
+            git push -f origin "v$TAG"
+            echo "v$TAG created :rocket:" >> "$GITHUB_STEP_SUMMARY"
           done
